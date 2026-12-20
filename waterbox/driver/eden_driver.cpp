@@ -27,6 +27,9 @@ bool chimera_solid_nsz(const char *path);
 
 #ifdef CHIMERA_GUEST
 #include <emulibc.h>
+#define CHIMERA_INVIS ECL_INVISIBLE
+#else
+#define CHIMERA_INVIS
 #endif
 
 #include "gl-bridge.h"
@@ -67,6 +70,11 @@ bool chimera_solid_nsz(const char *path);
 #include "video_core/renderer_vulkan/chimera_picture.h"
 #include "video_core/video_core.h"
 
+namespace Vulkan {
+CHIMERA_INVIS void (*g_chimera_picture)(const std::uint8_t *, std::uint32_t, std::uint32_t);
+CHIMERA_INVIS bool g_chimera_skip_readback;
+} // namespace Vulkan
+
 namespace chimera_eden {
 
 namespace {
@@ -85,23 +93,40 @@ void *alloc_unkept(size_t bytes) {
 #endif
 }
 
+// Host-only and output fields kept in invisible memory so turbo skipping and
+// host GPU context identities do not alter savestates (zero-initialized).
+struct HostScreen {
+    void (*bind)();
+    void (*release)();
+    bool skip_readback;
+    // the context the renderer's objects (and these) were made in: it moves
+    // when a savestate is loaded
+    uint64_t context_id;
+    // the picture as GL reads it and as the frontend takes it: in memory no
+    // state carries (a state is the machine; the frontend keeps pictures of
+    // its own)
+    uint8_t *rows, *latest;
+    size_t allocated;
+};
+CHIMERA_INVIS HostScreen g_host_screen;
+
+[[gnu::noinline]] void scrub_present_stack() {
+    uint8_t pad[4096];
+    std::memset(pad, 0, sizeof(pad));
+    __asm__ volatile("" : : "r"(pad) : "memory");
+}
+
 // The one GL context there is, the GPU bridge's: natively a real context
 // that one thread holds at a time (the hooks hand it over), in the sandbox
 // the host's, reached from whichever guest thread calls. Its "window" is a
 // framebuffer object of the screen's size, read back at every present.
 struct Screen {
-    void (*bind)() = nullptr;
-    void (*release)() = nullptr;
     bool opengl = false;
     // Eden's Vulkan renderer instead, through the Vulkan bridge: it draws
     // the screen into an image of its own and hands the rows over
     // (vulkan_picture)
     bool vulkan = false;
-    bool readback = true;
     unsigned int fbo = 0, color = 0, vao = 0;
-    // the context the renderer's objects (and these) were made in: it moves
-    // when a savestate is loaded
-    uint64_t context_id = 0;
 
     // a renderer on the host's GPU, either one
     bool gpu() const {
@@ -111,20 +136,15 @@ struct Screen {
     uint64_t current_context() const {
         return vulkan ? chimera_vk_context_id() : chimera_gl_context_id();
     }
-    // the picture as GL reads it and as the frontend takes it: in memory no
-    // state carries (a state is the machine; the frontend keeps pictures of
-    // its own)
-    uint8_t *rows = nullptr, *latest = nullptr;
-    size_t allocated = 0;
 
     // (once the screen's size is known; that pool is never given back)
     void allocate() {
         const size_t bytes = static_cast<size_t>(SCREEN_W) * SCREEN_H * 4;
-        if (bytes <= allocated)
+        if (bytes <= g_host_screen.allocated)
             return;
-        rows = static_cast<uint8_t *>(alloc_unkept(bytes));
-        latest = static_cast<uint8_t *>(alloc_unkept(bytes));
-        allocated = rows && latest ? bytes : 0;
+        g_host_screen.rows = static_cast<uint8_t *>(alloc_unkept(bytes));
+        g_host_screen.latest = static_cast<uint8_t *>(alloc_unkept(bytes));
+        g_host_screen.allocated = g_host_screen.rows && g_host_screen.latest ? bytes : 0;
     }
 
     unsigned int framebuffer() {
@@ -139,9 +159,7 @@ struct Screen {
         return fbo;
     }
 
-    void present() {
-        if (!readback || !opengl)
-            return;
+    [[gnu::noinline]] void present_readback() {
         if (getenv("CHIMERA_EDEN_GL_ERRORS")) {
             static unsigned long frames_seen, errors;
             for (GLenum e; (e = glGetError()) != GL_NO_ERROR;) {
@@ -151,7 +169,7 @@ struct Screen {
             frames_seen++;
         }
         const size_t stride = static_cast<size_t>(SCREEN_W) * 4;
-        if (!rows || !latest)
+        if (!g_host_screen.rows || !g_host_screen.latest)
             return;
         // The renderer's own state is left as it was found: its texture
         // downloads leave a pack buffer bound (a read would then go into
@@ -165,7 +183,7 @@ struct Screen {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         glPixelStorei(GL_PACK_ROW_LENGTH, 0);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, SCREEN_W, SCREEN_H, GL_BGRA, GL_UNSIGNED_BYTE, rows);
+        glReadPixels(0, 0, SCREEN_W, SCREEN_H, GL_BGRA, GL_UNSIGNED_BYTE, g_host_screen.rows);
         glPixelStorei(GL_PACK_ALIGNMENT, alignment);
         glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(pack_buffer));
@@ -175,8 +193,8 @@ struct Screen {
         // (its texture cache gives 1, the machine's memory gives what the
         // game drew), so it is not part of the picture.
         for (int y = 0; y < SCREEN_H; y++) {
-            const uint8_t *from = &rows[static_cast<size_t>(SCREEN_H - 1 - y) * stride];
-            uint8_t *to = &latest[static_cast<size_t>(y) * stride];
+            const uint8_t *from = &g_host_screen.rows[static_cast<size_t>(SCREEN_H - 1 - y) * stride];
+            uint8_t *to = &g_host_screen.latest[static_cast<size_t>(y) * stride];
             for (int x = 0; x < SCREEN_W; x++) {
                 uint32_t pixel;
                 std::memcpy(&pixel, from + x * 4, 4);
@@ -185,20 +203,28 @@ struct Screen {
             }
         }
     }
+
+    void present() {
+        if (!opengl)
+            return;
+        if (!g_host_screen.skip_readback)
+            present_readback();
+        scrub_present_stack();
+    }
 };
 Screen g_screen;
 
 // The Vulkan renderer's screen, read back at every present: BGRA rows, top
 // first. The screen has no alpha (as with OpenGL).
 void vulkan_picture(const u8 *bgra, u32 width, u32 height) {
-    if (!g_screen.latest || static_cast<int>(width) != SCREEN_W || static_cast<int>(height) != SCREEN_H)
+    if (!g_host_screen.latest || static_cast<int>(width) != SCREEN_W || static_cast<int>(height) != SCREEN_H)
         return;
     const size_t pixels = static_cast<size_t>(width) * height;
     for (size_t i = 0; i < pixels; i++) {
         uint32_t pixel;
         std::memcpy(&pixel, bgra + i * 4, 4);
         pixel |= 0xFF000000u;
-        std::memcpy(g_screen.latest + i * 4, &pixel, 4);
+        std::memcpy(g_host_screen.latest + i * 4, &pixel, 4);
     }
 }
 
@@ -206,18 +232,18 @@ void vulkan_picture(const u8 *bgra, u32 width, u32 height) {
 // lent the old one as mappings were memory of a context that is gone.
 void rebuild_own_vulkan() {
     chimera_vk_forget_mappings();
-    g_screen.context_id = chimera_vk_context_id();
+    g_host_screen.context_id = chimera_vk_context_id();
 }
 
 class BridgeContext : public Core::Frontend::GraphicsContext {
 public:
     void MakeCurrent() override {
-        if (g_screen.bind)
-            g_screen.bind();
+        if (g_host_screen.bind)
+            g_host_screen.bind();
     }
     void DoneCurrent() override {
-        if (g_screen.release)
-            g_screen.release();
+        if (g_host_screen.release)
+            g_host_screen.release();
     }
     void SwapBuffers() override {
         g_screen.present();
@@ -585,7 +611,8 @@ void rebuild_own_gl() {
     dump_gl_state("rebuild");
     glGenVertexArrays(1, &g_screen.vao);
     glBindVertexArray(g_screen.vao);
-    g_screen.context_id = chimera_gl_context_id();
+    g_screen.framebuffer();
+    g_host_screen.context_id = chimera_gl_context_id();
 }
 
 // An entry point the bridge does not carry. glad would leave its pointer
@@ -625,8 +652,8 @@ void *bridge_lookup(const char *name) {
 // glad's entry points through the bridge; false if the context is not what
 // Eden's renderer needs.
 bool load_gl(std::string &error) {
-    if (g_screen.bind)
-        g_screen.bind();
+    if (g_host_screen.bind)
+        g_host_screen.bind();
     const bool ok = gladLoadGLLoader(bridge_lookup) != 0;
     if (ok) {
         // The vendor paths whose entry points the bridge does not carry
@@ -649,10 +676,11 @@ bool load_gl(std::string &error) {
         dump_gl_state("fresh");
         glGenVertexArrays(1, &g_screen.vao);
         glBindVertexArray(g_screen.vao);
-        g_screen.context_id = chimera_gl_context_id();
+        g_screen.framebuffer();
+        g_host_screen.context_id = chimera_gl_context_id();
     }
-    if (g_screen.release)
-        g_screen.release();
+    if (g_host_screen.release)
+        g_host_screen.release();
     if (!ok)
         error = "error.gl_not_loaded";
     return ok;
@@ -1241,7 +1269,7 @@ bool boot(const std::string &game, const Options &options, std::string &error) {
         v.async_presentation.SetValue(false);
         v.renderer_debug.SetValue(false);
         Vulkan::g_chimera_picture = vulkan_picture;
-        g_screen.context_id = chimera_vk_context_id();
+        g_host_screen.context_id = chimera_vk_context_id();
     }
     // the screen is the console's own, 1280x720, whatever the game would do
     // on a television
@@ -1319,11 +1347,11 @@ bool boot(const std::string &game, const Options &options, std::string &error) {
         // said so a person can act on it
         const u32 code = static_cast<u32>(rc);
         if (rc == Core::SystemResultStatus::ErrorVideoCore) {
-            if (g_screen.opengl && g_screen.bind)
-                g_screen.bind();
+            if (g_screen.opengl && g_host_screen.bind)
+                g_host_screen.bind();
             const char *version = g_screen.opengl ? reinterpret_cast<const char *>(stable_get_string(GL_VERSION)) : nullptr;
-            if (g_screen.opengl && g_screen.release)
-                g_screen.release();
+            if (g_screen.opengl && g_host_screen.release)
+                g_host_screen.release();
             if (g_screen.vulkan)
                 error = "error.vulkan_not_started";
             else
@@ -1366,7 +1394,7 @@ bool boot(const std::string &game, const Options &options, std::string &error) {
             // land on another GL context, where every name the renderer
             // remembers is nothing or something else. It is made again, and
             // fills its caches from the machine's memory.
-            if (g_screen.gpu() && (g_screen.current_context() != g_screen.context_id || m.rebuild_every_frame)) {
+            if (g_screen.gpu() && (g_screen.current_context() != g_host_screen.context_id || m.rebuild_every_frame)) {
                 // the gate's rebuild before every frame stands for a state
                 // taken and loaded there: the core is told first, as the
                 // engine tells it before every state
@@ -1467,31 +1495,31 @@ void set_touch(bool down, int32_t x, int32_t y) {
 }
 
 void set_gl_thread_hooks(void (*bind)(), void (*release)()) {
-    g_screen.bind = bind;
-    g_screen.release = release;
+    g_host_screen.bind = bind;
+    g_host_screen.release = release;
 }
 
 const uint8_t *video(int &width, int &height) {
     width = SCREEN_W;
     height = SCREEN_H;
-    if (!g_screen.latest)
+    if (!g_host_screen.latest)
         g_screen.allocate();
-    return g_screen.latest;
+    return g_host_screen.latest;
 }
 
 void set_rendering(bool on) {
-    g_screen.readback = on;
-    Vulkan::g_chimera_readback = on;
+    g_host_screen.skip_readback = !on;
+    Vulkan::g_chimera_skip_readback = !on;
 }
 
 void state_saving() {
     if (!g_machine || !g_screen.opengl || !kept_images::active())
         return;
-    if (g_screen.bind)
-        g_screen.bind();
+    if (g_host_screen.bind)
+        g_host_screen.bind();
     VideoCore::ChimeraKeepScaled(g_machine->system);
-    if (g_screen.release)
-        g_screen.release();
+    if (g_host_screen.release)
+        g_host_screen.release();
 }
 
 uint64_t exited_at() {

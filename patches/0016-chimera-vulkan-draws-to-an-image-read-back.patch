@@ -32,7 +32,7 @@ diff --git a/src/video_core/renderer_vulkan/chimera_picture.h b/src/video_core/r
 new file mode 100644
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/chimera_picture.h
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,17 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +
@@ -41,12 +41,13 @@ new file mode 100644
 +namespace Vulkan {
 +
 +// Chimera: where the screen goes once it is read back (the core's driver
-+// sets it): BGRA rows, top first, width * 4 bytes each.
-+inline void (*g_chimera_picture)(const std::uint8_t* bgra, std::uint32_t width,
-+                                 std::uint32_t height) = nullptr;
-+// and whether to read it back at all (not while the frontend fast-forwards:
++// defines both in ECL_INVISIBLE memory so turbo never alters savestates):
++// BGRA rows, top first, width * 4 bytes each.
++extern void (*g_chimera_picture)(const std::uint8_t* bgra, std::uint32_t width,
++                                 std::uint32_t height);
++// and whether to skip readback (while the frontend fast-forwards:
 +// the screen is still drawn, as the machine may read what was drawn)
-+inline bool g_chimera_readback = true;
++extern bool g_chimera_skip_readback;
 +
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
@@ -88,7 +89,7 @@ diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core
 +    // (the image is made, and made again at another size, by the blit)
 +    scheduler.RequestOutsideRenderPassOperationContext();
 +    blit_capture.DrawToFrame(device, rasterizer, &chimera_frame, framebuffers, layout, 1, format);
-+    if (!g_chimera_readback) {
++    if (g_chimera_skip_readback) {
 +        scheduler.Flush();
 +        return;
 +    }
